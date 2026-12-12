@@ -29,3 +29,4 @@ bash.exe.stackdump
 # 8亿-20亿字节的卫星嵌入 parquet，由 data/earth/fetch_embeddings.py 断点续传拉取
 data/earth/*.parquet
 data/earth/*.tmp
+*.bak-*
