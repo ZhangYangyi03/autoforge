@@ -20,6 +20,17 @@ Read it at the start of a turn, and again before you commit. `read` advances a
 per-reader cursor stored on disk, so a second call returns only what is new —
 `--peek` looks without advancing, `--all` ignores the cursor.
 
+A message can carry a conversation and a subject, so you can subscribe instead
+of reading everything:
+
+    auto bus send --as me --board autoforge --thread lane-42 --tag ui "..."
+    auto bus read --as me --board autoforge --thread lane-42   # just that one
+    auto bus read --as me --board autoforge --tag ui --preview  # bodies cut short
+    auto bus watch --as me --board autoforge                   # print what lands, keep waiting
+
+`watch` polls a file and does not pretend otherwise; it does not advance your
+cursor, so what it prints stays unread for the next real `read`.
+
 Messages are plain text. Useful kinds, by convention: `claim` when you are about
 to edit a file, `ask` for a question you need answered, `answer` for the
 answer, `done` when you have stopped touching something.
@@ -49,3 +60,23 @@ more than either result alone.
 A peer's summary is a claim, not evidence — including a claim that a fix
 worked, or that a test suite is green. Re-run the thing. When two sessions
 disagree, the disagreement is the finding.
+
+## Resuming continues a run; forking makes a second one
+
+    auto runs list                            # what was interrupted, and why
+    auto runs resume --id <id>                # carry that record on, in place
+    auto runs fork --id <id> --at-turn 4      # branch it; the original stays
+
+`resume` takes the record over, so the evidence of what was actually tried is
+gone. `fork` writes a second record from the same conversation and leaves the
+first alone — that is the way to try a different answer without destroying the
+one on the record. The tool form is `fork_run`; a branch has no writer until
+something resumes it, which is why it reads `resumable` and not `live`.
+
+## A prompt change is a claim
+
+`amend_self` requires a rationale, and a rationale is not evidence. `prompt_lab`
+is where a change becomes measurable: save the variant, attach scores from real
+runs, and let `compare` refuse when two samples or a wide spread do not support
+a verdict. Amending the system prompt files the new text automatically, named by
+its digest, so reverting to an already-measured prompt reuses its old scores.

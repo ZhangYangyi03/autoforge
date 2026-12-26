@@ -50,7 +50,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 import time as _time
 
 #: The kinds a message may claim to be. A closed set, so a reader can filter on
@@ -140,7 +140,7 @@ def _ppid_of(pid) -> int:
         k.CloseHandle(snap)
 
 def _base_dir() -> str:
-    """The per-user data root, however this platform spells it.
+    r"""The per-user data root, however this platform spells it.
 
     On Windows the fallback is `%USERPROFILE%\AppData\Local`, not
     `%USERPROFILE%`. `LOCALAPPDATA` is one of the variables the sandbox does
@@ -313,6 +313,26 @@ def _stamp() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+#: Codex's board caps a posted body at 512 KiB and a preview is what a reader
+#: sees before it decides to open the thread. The number matters less than the
+#: decision: a bus entry is a *pointer* to work, not the work, and a reader that
+#: pulls a megabyte per line to find out whether it cares is the reason nobody
+#: polls a shared file. 240 chars is enough for the sentence that says why.
+PREVIEW_CHARS = 240
+
+
+def _public(entry: dict[str, Any]) -> dict[str, Any]:
+    """One entry with its body cut down to a preview, for listing."""
+    if "broken" in entry:
+        return entry
+    out = dict(entry)
+    body = str(out.get("body") or "")
+    if len(body) > PREVIEW_CHARS:
+        out["body"] = body[:PREVIEW_CHARS] + f"\u2026 [{len(body)} chars]"
+        out["truncated"] = True
+    return out
+
+
 class Bus:
     """One bus directory: its boards, its cursors, its registry."""
 
@@ -338,7 +358,9 @@ class Bus:
     # -- writing ---------------------------------------------------------
     def send(self, *, sender: str, board: str, body: str, to: str = "*",
              kind: str = "msg", reply_to: str | None = None,
-             session: str | None = None) -> dict[str, Any]:
+             session: str | None = None, thread: str | None = None,
+             tags: Sequence[str] | None = None,
+             turn: str | None = None) -> dict[str, Any]:
         """Append one entry and return it.
 
         One `write` call, then flush: a line is far under the size at which an
@@ -361,6 +383,26 @@ class Bus:
             # be told apart from its own predecessor without this.
             "session": session or own_session_id(),
         }
+        # Codex's board contract (codex-rs/agent-message-board) carries two
+        # things this file did not: a *thread* a message belongs to, and
+        # *tags* that let a reader subscribe to a subject rather than to a
+        # sender. Both are added as absent-by-default fields, so every entry
+        # already on disk stays valid and every existing reader keeps working.
+        #
+        # `turn` is the third and the important one. Codex's own comment on its
+        # notification is "hosts must atomically check turn_id when admitting
+        # it; a received preview must never start a new turn". The failure it
+        # prevents is the one that makes a file bus untrustworthy: a message
+        # that arrives while an answer is already being computed, and gets read
+        # as the reason that answer happened. Stamping the turn it was written
+        # for makes "this was addressed to the work in progress" a fact instead
+        # of a feeling.
+        if thread:
+            entry["thread"] = str(thread)
+        if tags:
+            entry["tags"] = [str(t) for t in tags][:12]
+        if turn:
+            entry["turn"] = str(turn)
         with open(self.board_path(board), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             fh.flush()
@@ -425,7 +467,10 @@ class Bus:
 
     def read(self, board: str, reader: str, *, advance: bool = True,
              only_mine: bool = False, everything: bool = False,
-             include_departed: bool = False, include_dead: bool = False) -> list[dict[str, Any]]:
+             include_departed: bool = False, include_dead: bool = False,
+             thread: str | None = None, tag: str | None = None,
+             kind: str | None = None,
+             public: bool = False) -> list[dict[str, Any]]:
         """Entries this reader has not seen, oldest first.
 
         `--mine` filters what is *shown*, but the cursor still moves past
@@ -478,6 +523,19 @@ class Bus:
                     continue
             if only_mine and entry.get("to") not in ("*", reader):
                 continue
+            # Subscriptions, in the two forms that are cheap on a file: a
+            # thread is one conversation and a tag is one subject. Both filter
+            # what is *shown* while the cursor still moves past everything, for
+            # the same reason `only_mine` does -- a filtered read that held the
+            # cursor back would resurrect every skipped line on the next call.
+            if thread and str(entry.get("thread") or "") != thread:
+                continue
+            if tag and tag not in (entry.get("tags") or []):
+                continue
+            if kind and entry.get("kind") != kind:
+                continue
+            if public:
+                entry = _public(entry)
             out.append(entry)
         if advance:
             self.set_cursor(board, reader, len(lines))
@@ -487,14 +545,21 @@ class Bus:
         (self.cursors_dir / f"{board}.{reader}").write_text(str(value),
                                                             encoding="utf-8")
 
-    def tail(self, board: str, n: int = 20) -> list[dict[str, Any]]:
+    def tail(self, board: str, n: int = 20, *,
+             thread: str | None = None, tag: str | None = None) -> list[dict[str, Any]]:
         """The last `n` entries, cursor untouched — for catching up, not reading."""
         out: list[dict[str, Any]] = []
         for raw in self.all_lines(board)[-n:]:
             try:
-                out.append(json.loads(raw))
+                entry = json.loads(raw)
             except json.JSONDecodeError:
                 out.append({"broken": raw})
+                continue
+            if thread and str(entry.get("thread") or "") != thread:
+                continue
+            if tag and tag not in (entry.get("tags") or []):
+                continue
+            out.append(entry)
         return out
 
     # -- presence --------------------------------------------------------
@@ -622,9 +687,20 @@ def render(entry: dict[str, Any]) -> str:
     if "broken" in entry:
         return f"  [unparseable line] {entry['broken']}"
     to = entry.get("to", "*")
+    # The thread and the tags are shown because they are the reason a reader
+    # filtered this line in: `--thread T1` printing a bare message leaves the
+    # reader unable to tell which conversation it answered.
+    marks = []
+    if entry.get("thread"):
+        marks.append(f"thread={entry['thread']}")
+    if entry.get("tags"):
+        marks.append("tags=" + ",".join(str(t) for t in entry["tags"]))
+    if entry.get("turn"):
+        marks.append(f"turn={entry['turn']}")
+    suffix = ("  [" + " ".join(marks) + "]") if marks else ""
     return (f"  [{str(entry.get('ts', '?'))[:19].replace('T', ' ')}] "
             f"{entry.get('from', '?')} -> {to if to != '*' else 'all'} "
-            f"({entry.get('kind', 'msg')})\n"
+            f"({entry.get('kind', 'msg')}){suffix}\n"
             f"      {entry.get('body', '')}")
 
 
@@ -740,6 +816,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--to", default="*", help="a reader's name, or * for all")
     s.add_argument("--kind", default="msg", choices=KINDS)
     s.add_argument("--reply-to", default=None)
+    s.add_argument("--thread", default=None,
+                   help="the conversation this belongs to")
+    s.add_argument("--tag", action="append", default=None,
+                   help="a subject label; repeatable")
+    s.add_argument("--turn", default=None,
+                   help="the turn this was written for")
     s.add_argument("--session", default="",
                    help="the session id to stamp; defaults to "
                         "$AUTOFORGE_SESSION_ID, else the live session "
@@ -754,6 +836,12 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("--mine", action="store_true",
                     help="show only entries addressed to me")
     rd.add_argument("--json", action="store_true")
+    rd.add_argument("--thread", default=None, help="only this thread")
+    rd.add_argument("--tag", default=None, help="only entries carrying this tag")
+    rd.add_argument("--kind-only", dest="kind_only", default=None,
+                    help="only this kind of entry")
+    rd.add_argument("--preview", action="store_true",
+                    help="cut long bodies to a preview (listing, not reading)")
     rd.add_argument("--departed", action="store_true",
                     help="show what is no longer current: sessions that left, "
                          "or whose process is gone")
@@ -765,10 +853,25 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--board", default="default")
     t.add_argument("-n", type=int, default=20)
     t.add_argument("--json", action="store_true")
+    t.add_argument("--thread", default=None)
+    t.add_argument("--tag", default=None)
 
     st = sub.add_parser("startup", help="register and report who else is live")
     st.add_argument("--as", dest="who", default="autoforge")
     st.add_argument("--session", default="")
+
+    w = sub.add_parser("watch", help="wait for new entries and print them as "
+                                     "they land (pull, made to feel like push)")
+    w.add_argument("--as", dest="who", required=True)
+    w.add_argument("--board", default="default")
+    w.add_argument("--interval", type=float, default=2.0,
+                   help="seconds between looks")
+    w.add_argument("--timeout", type=float, default=0.0,
+                   help="stop after this many seconds (0 = forever)")
+    w.add_argument("--mine", action="store_true")
+    w.add_argument("--thread", default=None)
+    w.add_argument("--tag", default=None)
+    w.add_argument("--json", action="store_true")
 
     sub.add_parser("boards", help="list boards and their depth")
     sub.add_parser("mounts", help="every directory this protocol might live in, "
@@ -804,7 +907,8 @@ def cmd_bus(argv: list[str] | None = None) -> int:
                    or bus.live_session_for(args.who))
         e = bus.send(sender=args.who, board=args.board, body=body,
                      to=args.to, kind=args.kind, reply_to=args.reply_to,
-                     session=session or None)
+                     session=session or None, thread=args.thread,
+                     tags=args.tag, turn=args.turn)
         print(f"sent {e['id']} to {args.board} "
               f"(to={e['to']}, kind={e['kind']})")
         # Say the *root* as well as the board. Exit code 0 and "sent <id>" were
@@ -826,7 +930,9 @@ def cmd_bus(argv: list[str] | None = None) -> int:
         entries = bus.read(args.board, args.who, advance=not args.peek,
                            only_mine=args.mine, everything=args.all,
                            include_departed=args.departed,
-                           include_dead=args.dead)
+                           include_dead=args.dead, thread=args.thread,
+                           tag=args.tag, kind=args.kind_only,
+                           public=args.preview)
         if not entries:
             print(f"(nothing unread on {args.board} for {args.who})")
             return 0
@@ -839,9 +945,35 @@ def cmd_bus(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "tail":
-        for e in bus.tail(args.board, args.n):
+        for e in bus.tail(args.board, args.n, thread=args.thread, tag=args.tag):
             print(json.dumps(e, ensure_ascii=False) if args.json else render(e))
         return 0
+
+    if args.cmd == "watch":
+        # Polling, said out loud. A file cannot push and this program does not
+        # pretend otherwise; what it removes is the part the reader had to do by
+        # hand -- waking up, asking, and remembering where it got to. The cursor
+        # is left alone: a watcher that *consumed* what it printed would make
+        # the same message unread for every other view of the same board.
+        deadline = (_time.time() + args.timeout) if args.timeout else None
+        seen = bus.cursor(args.board, args.who)
+        quiet = 0
+        try:
+            while True:
+                entries = bus.read(args.board, args.who, advance=False,
+                                   only_mine=args.mine, everything=True,
+                                   thread=args.thread, tag=args.tag)
+                fresh = entries[seen:] if seen <= len(entries) else entries
+                for e in fresh:
+                    print(json.dumps(e, ensure_ascii=False) if args.json
+                          else render(e), flush=True)
+                seen = len(entries)
+                quiet = 0 if fresh else quiet + 1
+                if deadline and _time.time() >= deadline:
+                    return 0
+                _time.sleep(max(0.2, args.interval))
+        except KeyboardInterrupt:
+            return 0
 
     if args.cmd == "boards":
         found = bus.boards()

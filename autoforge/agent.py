@@ -787,6 +787,12 @@ BUILTIN_SCOPES: dict[str, str] = {
     "resume_run": "local_write",
     "runs_forget": "local_write",
     "runs_status": "read_only",
+    # A fork writes a second record beside the first and touches nothing else.
+    "fork_run": "local_write",
+    # The prompt lab writes variant text and score lines under the agent's own
+    # home; `current` also renders the live prompt, which reaches no further
+    # than reading a file does.
+    "prompt_lab": "local_write",
     # verify_ledger reads the log and, when asked, writes one anchor row. The
     # anchor is the whole reason it can catch a truncated tail, so it is not
     # split off: this tool's cost is a read plus at most one append.
@@ -3065,7 +3071,30 @@ class ForgeAgent:
                     self.pipeline.config.max_rounds = val
 
             elif target == "system_prompt":
-                a = self.selfmod.amend(self, "system_prompt", str(new_value), rationale)
+                new_prompt = str(new_value)
+                a = self.selfmod.amend(self, "system_prompt", new_prompt, rationale)
+                # ...and file the new text as a measurable variant, before the
+                # amendment is even accepted. A prompt change that is argued for
+                # but never scored is how every change so far was justified: the
+                # rationale was the evidence. Recording the text here costs one
+                # small write and makes `prompt_lab` able to say, later, whether
+                # it was an improvement or just a different opinion -- which is
+                # the difference between amending a prompt and believing in one.
+                # Failure to record must never block the amendment itself.
+                if a.accepted:
+                    # Named by the text's own digest, so amending back to a
+                    # prompt that was already measured is the same variant and
+                    # its old scores still apply -- reverting is a real move and
+                    # it should not look like a new, unmeasured one.
+                    try:
+                        from . import promptlab
+
+                        name = "prompt-" + promptlab._digest(new_prompt)
+                        was = promptlab._digest(str(a.before))
+                        promptlab.save(name, new_prompt, note=rationale[:200],
+                                       parent=f"prompt-{was}" if was != name else "")
+                    except Exception:                  # noqa: BLE001 - never block
+                        pass
 
             elif target == "routing_weights":
                 parsed, err = _coerce_weights(new_value, self.router.weights)
@@ -3106,6 +3135,99 @@ class ForgeAgent:
                 "rationale": {"type": "string", "description": "WHY you are changing yourself"},
             }, "required": ["target", "new_value", "rationale"]},
             fn=amend_self, source="builtin", tags=["meta"],
+        ))
+
+        def prompt_lab(action: str = "report", variant: str = "", score: float = 0.0,
+                       text: str = "", note: str = "", other: str = "",
+                       higher_is_better: bool = True) -> str:
+            """Score prompt variants and compare two by name.
+
+            This exists because every prompt change so far was argued rather
+            than measured: `amend_self` demanded a rationale and got one, and
+            "it reads better" is a rationale. It is not evidence. The two
+            upstreams that think about this seriously -- MetaGPT's AFlow/SPO
+            line and Claude's cache-token accounting -- both start from the same
+            premise, which is that the effect of an edit is a number.
+
+            It does not search for a prompt. It makes a comparison *statable*:
+            two named variants, the scores their runs produced, and a verdict
+            that refuses when the evidence does not support one.
+            """
+            from . import promptlab
+
+            if action == "report":
+                return promptlab.report()
+            if action == "save":
+                if not variant or not text:
+                    return "save needs both variant and text"
+                try:
+                    rec = promptlab.save(variant, text, note=note)
+                except ValueError as exc:
+                    return str(exc)
+                return (f"saved variant {rec['name']} ({rec['digest']}, "
+                        f"{rec['chars']} chars)")
+            if action == "score":
+                if not variant:
+                    return "score needs a variant name"
+                try:
+                    promptlab.record(variant, score, note=note)
+                except ValueError as exc:
+                    return str(exc)
+                s = promptlab.stats(variant)
+                return f"scored {variant}: {s.summary()}"
+            if action == "compare":
+                if not variant or not other:
+                    return "compare needs both variant and other"
+                result = promptlab.compare(variant, other,
+                                           higher_is_better=higher_is_better)
+                lines = [f"{result['verdict'].upper()} -- {result['reason']}",
+                         f"  {result['a']}", f"  {result['b']}"]
+                return "\n".join(lines)
+            if action == "current":
+                # Snapshot the prompt the next model call will actually see, so
+                # it can be scored at all. The rendered prompt is not the stored
+                # one -- it carries the live mission block, the host probe and
+                # the budget lines -- and measuring something other than what
+                # runs would be the same mistake in a new place.
+                try:
+                    live = self._effective_prompt()
+                except Exception as exc:               # noqa: BLE001
+                    return f"cannot render the live prompt: {exc}"
+                name = variant or ("prompt-" + promptlab._digest(live))
+                try:
+                    rec = promptlab.save(name, live, note=note or "snapshot")
+                except ValueError as exc:
+                    return str(exc)
+                return (f"saved the live prompt as {rec['name']} "
+                        f"({rec['chars']} chars)")
+            return (f"unknown action {action!r}; use report | save | score | "
+                    f"compare | current")
+
+        self._add(ToolSpec(
+            name="prompt_lab",
+            description=(
+                "Measure a change to your own prompt instead of arguing for it: "
+                "save named variants, attach scores to them, and get a verdict "
+                "that refuses when two samples or a wide spread do not support "
+                "one. Actions: report (every variant and its scores), save, "
+                "score, compare (two variants), current (snapshot the prompt the "
+                "next model call will see)."
+            ),
+            parameters={"type": "object", "properties": {
+                "action": {"type": "string",
+                           "description": "report | save | score | compare | current"},
+                "variant": {"type": "string", "description": "variant name"},
+                "other": {"type": "string",
+                          "description": "the variant to compare against"},
+                "text": {"type": "string", "description": "the prompt text, for save"},
+                "score": {"type": "number", "description": "the score, for score"},
+                "note": {"type": "string", "description": "why / what was run"},
+                "higher_is_better": {"type": "boolean",
+                                     "description": "default true; false for a cost"},
+            }, "required": ["action"]},
+            fn=prompt_lab, source="builtin",
+            effect_signature="local_write",
+            tags=["meta", "self-modification", "measurement"],
         ))
 
     def _tool_source(self) -> None:
@@ -4005,6 +4127,36 @@ class ForgeAgent:
                     f"{'the run was ended by the agent' if result.self_terminated else ''}"
                     f"\n{head[:1500]}").strip()
 
+        def fork_run(run_id: str = "", title: str = "", at_turn: int = 0) -> str:
+            """Branch a run into a second one at the same point in its transcript.
+
+            The difference from `resume_run` is what survives. A resume takes the
+            record over and the original is gone; a fork leaves it standing, so
+            both paths stay on disk and the ledger can be asked which one was
+            carried on. That is the whole reason to have both.
+            """
+            mark = None
+            for m in runs_mod.unfinished():
+                if m.run_id == run_id or m.run_id.startswith(run_id):
+                    mark = m
+                    break
+            if mark is None:
+                return (f"no unfinished run matches {run_id!r}; "
+                        f"runs_status lists what there is")
+            if not mark.messages:
+                return (f"run {mark.run_id} holds no transcript, so there is "
+                        f"nothing to branch from")
+            cut = int(at_turn) if at_turn else None
+            if cut is not None and not (0 < cut <= len(mark.messages)):
+                return (f"at_turn={cut} is outside this transcript, which holds "
+                        f"{len(mark.messages)} message(s)")
+            journal = runs_mod.fork(mark, title=title, to=cut)
+            return (f"forked run {mark.run_id} into {journal.mark.run_id} "
+                    f"({len(journal.mark.messages)} message(s)"
+                    f"{f', first {cut}' if cut else ''}); the original is "
+                    f"untouched. Continue it with resume_run(run_id="
+                    f"{journal.mark.run_id!r}).")
+
         def runs_forget(run_id: str, why: str = "") -> str:
             """Drop one record so it is never resumed.
 
@@ -4076,6 +4228,30 @@ class ForgeAgent:
             }, "required": ["run_id"]},
             fn=runs_forget, source="builtin",
             tags=["runs", "resume", "durability"],
+        ))
+        self._add(ToolSpec(
+            name="fork_run",
+            description=(
+                "Branch an interrupted or finished run into a second one that "
+                "starts from the same conversation, leaving the original "
+                "untouched. Use it to try a different answer to the same problem "
+                "without re-billing the turns that led up to it: fork from turn "
+                "N and the copy holds the first N turns. Resuming continues a run "
+                "in place; forking makes a second path."
+            ),
+            parameters={"type": "object", "properties": {
+                "run_id": {"type": "string",
+                           "description": "run id or prefix to branch from"},
+                "title": {"type": "string",
+                          "description": "what this branch is trying (defaults to "
+                                         "the original task)"},
+                "at_turn": {"type": "integer",
+                            "description": "keep only the first N messages of the "
+                                           "transcript; omit to copy all of it"},
+            }, "required": ["run_id"]},
+            fn=fork_run, source="builtin",
+            effect_signature="local_write",
+            tags=["runs", "resume", "durability", "fork"],
         ))
 
     def _mission_store(self) -> MissionStore:

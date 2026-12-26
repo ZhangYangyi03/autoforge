@@ -734,3 +734,138 @@ class TestFromTheCommandLine:
         assert "resuming bbb222" in out
         assert "port the parser" in out
         assert "gone" in out, "the reason it was resumable must be shown"
+
+# ======================================================================
+# forking: a second path from the same point
+# ======================================================================
+class TestForkingARun:
+    """Why this exists at all, in the terms of the thing it fixes.
+
+    `resume` takes the record over: the record is rewritten with the new
+    writer's pid and the original is gone. So trying a different answer to the
+    same question used to cost the evidence of what was actually tried, and the
+    operator's "what if it had done X instead" had no way to be answered safely.
+    A fork writes a *second* record from the same transcript and leaves the
+    first exactly as it was.
+    """
+
+    def test_a_fork_copies_the_conversation_and_leaves_the_original(self, tmp_path):
+        root = str(tmp_path / "runs")
+        original = write_mark(root, rid="orig01", age=900)
+        before = runs._path("orig01", root).read_bytes()
+
+        branch = runs.fork(original, title="try the other parser", root=root)
+
+        assert runs._path("orig01", root).read_bytes() == before, \
+            "a fork must not touch the run it branched from"
+        copy = runs.Mark.from_dict(
+            json.loads(runs._path(branch.mark.run_id, root).read_text()))
+        assert branch.mark.run_id != "orig01"
+        assert copy.forked_from == "orig01"
+        assert copy.task == "try the other parser"
+        assert [(m.role, m.content) for m in copy.messages] == \
+               [(m.role, m.content) for m in original.messages]
+        assert copy.writer_pid == 0, \
+            ("a branch has no writer until something resumes it -- stamping " 
+             "this pid would make it read `live` and never be picked up")
+
+    def test_a_fork_starts_with_a_full_resume_budget(self, tmp_path):
+        """`attempts` is spent budget on *that* record. A branch is a fresh
+        attempt at the question, not a fifth retry of one that kept failing --
+        carrying the count over would make a fork look exhausted on arrival."""
+        root = str(tmp_path / "runs")
+        original = write_mark(root, rid="orig02", age=900, attempts=3)
+        branch = runs.fork(original, root=root)
+        assert branch.mark.attempts == 0
+        assert branch.mark.claim()[0] == "resumable"
+
+    def test_the_cut_is_the_first_n_messages(self, tmp_path):
+        root = str(tmp_path / "runs")
+        original = write_mark(root, rid="orig03", age=900)
+        branch = runs.fork(original, root=root, to=2)
+        assert len(branch.mark.messages) == 2
+        assert branch.mark.messages[0].role == "user"
+        assert branch.mark.messages[-1].role == "assistant"
+
+    def test_a_cut_past_the_end_is_clamped_not_an_error(self, tmp_path):
+        """`to` is a caller's guess about where the mistake was. A guess past the
+        end means "the whole thing", not a crash in the middle of a resume path
+        -- this runs where something is already broken."""
+        root = str(tmp_path / "runs")
+        original = write_mark(root, rid="orig04", age=900)
+        branch = runs.fork(original, root=root, to=99)
+        assert len(branch.mark.messages) == len(original.messages)
+
+    def test_both_branches_are_visible_and_named(self, tmp_path):
+        root = str(tmp_path / "runs")
+        original = write_mark(root, rid="orig05", age=900)
+        branch = runs.fork(original, root=root)
+        rows = {r["run_id"]: r for r in runs.forkable(root)}
+        assert set(rows) == {"orig05", branch.mark.run_id}
+        assert rows[branch.mark.run_id]["forked_from"] == "orig05"
+        assert rows["orig05"]["forked_from"] == ""
+        # And a fork is a resumable run like any other, not a special case the
+        # resume path has to learn about.
+        assert rows[branch.mark.run_id]["status"] == "resumable"
+
+    def test_an_empty_transcript_forks_into_a_record_nothing_can_continue(
+            self, tmp_path):
+        """A branch is only worth having if there is a conversation to branch
+        from. The record is still written -- deleting it here would hide the
+        fact that someone asked -- but `claim` says plainly that it holds no
+        task, so the resume path refuses it rather than re-running a blank."""
+        root = str(tmp_path / "runs")
+        original = write_mark(root, rid="orig06", age=900, msgs=[])
+        branch = runs.fork(original, root=root)
+        status, reason = branch.mark.claim()
+        assert status == "stale"
+        assert "no task to continue" in reason
+
+
+# ======================================================================
+# forking, as the model reaches it
+# ======================================================================
+class TestForkThroughTheToolRegistry:
+    """The same two facts, asked from the side the model actually reaches: the
+    name has to be in the registry, and the answer has to say both run ids --
+    a fork that reports only its own id leaves the caller unable to name the
+    branch it just made."""
+
+    def _agent(self):
+        from autoforge.agent import ForgeAgent
+        from autoforge.autonomy.policy import FULL_FREEDOM
+        return ForgeAgent(MockLLMClient(script=[]), policy=FULL_FREEDOM)
+
+    def test_fork_run_is_offered_and_names_both_runs(self, tmp_path, monkeypatch):
+        root = str(tmp_path)
+        write_mark(root, rid="orig07", age=900)
+        monkeypatch.setenv("AUTOFORGE_RUNS", root)
+        a = self._agent()
+        assert "fork_run" in a.registry.names(), "fork_run is not reachable"
+        text = a.registry.get("fork_run").fn(
+            run_id="orig07", title="the other parser")
+        assert "orig07" in text and "forked" in text
+        marked = runs.unfinished(root)
+        assert len(marked) == 2, "both the original and the branch must be on disk"
+        branch = next(m for m in marked if m.run_id != "orig07")
+        assert branch.task == "the other parser"
+        assert branch.forked_from == "orig07"
+
+    def test_an_unknown_run_is_refused_with_the_way_to_find_one(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AUTOFORGE_RUNS", str(tmp_path))
+        a = self._agent()
+        text = a.registry.get("fork_run").fn(run_id="nope")
+        assert "no unfinished run" in text
+        assert "runs_status" in text, \
+            "a refusal that does not say how to look is a dead end"
+
+    def test_a_cut_that_is_out_of_range_is_named_not_silently_ignored(
+            self, tmp_path, monkeypatch):
+        root = str(tmp_path)
+        write_mark(root, rid="orig08", age=900)
+        monkeypatch.setenv("AUTOFORGE_RUNS", root)
+        a = self._agent()
+        text = a.registry.get("fork_run").fn(run_id="orig08", at_turn=99)
+        assert "outside this transcript" in text
+        assert len(runs.unfinished(root)) == 1, "nothing was created"

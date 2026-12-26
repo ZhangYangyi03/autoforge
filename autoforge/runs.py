@@ -275,6 +275,11 @@ class Mark:
     cwd: str = ""
     last_action: str = ""
     prior_run_id: str = ""
+    #: The run this one was branched from, when it was. A resume continues a
+    #: record; a fork starts a second record from the same conversation, and the
+    #: difference has to survive on disk or "which attempt was continued" cannot
+    #: be answered later. Empty for every run that was not forked.
+    forked_from: str = ""
     messages: list[Message] = field(default_factory=list)
     #: How many messages were trimmed off the tail by `repair` on the way in.
     #: Not stored on disk -- it is a property of this reading, not of the
@@ -296,6 +301,7 @@ class Mark:
             "cwd": self.cwd,
             "last_action": self.last_action,
             "prior_run_id": self.prior_run_id,
+            "forked_from": self.forked_from,
             # The system prompt is deliberately NOT here. It is re-rendered by
             # the agent that resumes, because this machine's prompt carries the
             # mission list, the kept facts and the host probe -- all of which are
@@ -327,6 +333,7 @@ class Mark:
             cwd=str(data.get("cwd") or ""),
             last_action=str(data.get("last_action") or ""),
             prior_run_id=str(data.get("prior_run_id") or ""),
+            forked_from=str(data.get("forked_from") or ""),
             messages=kept,
             dropped_steps=dropped,
         )
@@ -398,6 +405,13 @@ class Mark:
                 return ("waiting", f"the writer stopped {_human(age)} ago -- "
                                    "letting the record settle so two resumers "
                                    "do not start the same run")
+            # A branch that was never picked up has no writer to lose, and
+            # saying "the writer (pid 0) is gone" describes a process that
+            # never existed. Name what is actually true: nothing has taken it.
+            if self.writer_pid <= 0:
+                return ("resumable", f"nobody has taken this branch up yet; it "
+                                     f"holds {len(self.messages)} message(s) "
+                                     f"from {_human(age)} ago")
             return ("resumable", f"the writer (pid {self.writer_pid}) is gone; "
                                  f"stopped {_human(age)} ago after "
                                  f"{self.turns} turn(s)")
@@ -547,6 +561,73 @@ class Journal:
         if exc_type is None:
             self.finish()
         return False
+
+
+def fork(mark: Mark, *, title: str = "",
+         root: str | os.PathLike[str] | None = None,
+         to: int | None = None) -> "Journal":
+    """Branch one checkpoint into a new run that starts from the same place.
+
+    The idea is Claude Agent SDK's `fork_session`: a run that went down one road
+    can be sent down another *from the point where the roads parted*, without
+    replaying (and re-billing) everything before the fork. On this host the
+    reason is concrete -- `resume` re-enters the record in place, so trying
+    "answer this differently" costs the original attempt, and the operator's
+    habit of asking "what if it had done X" had no way to be answered without
+    destroying the evidence of what it actually did.
+
+    What is copied is the *conversation*, not the file: the new record gets a
+    new run_id, the new writer's pid, `attempts=0` (it is a fresh attempt, not a
+    retry of the same one) and `forked_from` naming where it came from. The
+    original is left exactly as it was, so both branches stay readable and the
+    ledger can be asked which one was continued.
+
+    `to` truncates the copy: fork from turn N of an eight-turn run and you get
+    the eight-turn run's first N turns. Choosing the cut is the caller's job
+    because only the caller knows which turn was the mistake -- guessing it from
+    the text is how a tool ends up forking at a place that never existed.
+    """
+    msgs = list(mark.messages)
+    if to is not None:
+        cut = max(0, min(int(to), len(msgs)))
+        msgs = msgs[:cut]
+    new = Journal(title or mark.task, root=root,
+                  session=mark.session, cwd=mark.cwd)
+    # No writer yet, and that is the honest value. A fork is a *conversation
+    # waiting for someone to pick it up*, not a run in progress: `writer_pid`
+    # is whatever process is driving the loop, and between `fork` and the
+    # `resume_run` that continues it there is none. Stamping this process's pid
+    # here would make the branch read `live` for as long as the forking session
+    # runs, which is the one state that keeps it from ever being resumed.
+    new.mark.writer_pid = 0
+    # ...and its last beat is the beat it inherited. Nothing has happened in
+    # this branch since the turn it was cut at, so pretending otherwise would
+    # both reset the 24-hour staleness judgement and hide how old the
+    # conversation actually is.
+    new.mark.updated_at = mark.updated_at
+    new.mark.messages = msgs
+    new.mark.turns = int(mark.turns) if to is None else min(int(mark.turns), len(msgs))
+    new.mark.last_action = f"forked from run {mark.run_id}"
+    new.mark.forked_from = mark.run_id
+    _atomic_write(_path(new.mark.run_id, root),
+                  json.dumps(new.mark.to_dict(), ensure_ascii=False))
+    return new
+
+
+def forkable(root: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+    """Every record on disk with what a fork of it would start from."""
+    out: list[dict[str, Any]] = []
+    for mark in unfinished(root):
+        out.append({
+            "run_id": mark.run_id,
+            "task": mark.task[:120],
+            "turns": mark.turns,
+            "messages": len(mark.messages),
+            "age_s": round(mark.age, 1),
+            "status": mark.claim()[0],
+            "forked_from": mark.forked_from,
+        })
+    return out
 
 
 def unfinished(root: str | os.PathLike[str] | None = None) -> list[Mark]:
@@ -748,6 +829,6 @@ def report(root: str | os.PathLike[str] | None = None) -> str:
 
 __all__ = [
     "DEFAULT_TTL_S", "Journal", "MAX_RESUMES", "Mark", "SETTLE_S", "SCHEMA",
-    "WEDGED_AFTER_S", "journal_dir", "prune", "repair", "report", "resumable",
-    "resume_prompt", "scan", "unfinished",
+    "WEDGED_AFTER_S", "fork", "forkable", "journal_dir", "prune", "repair",
+    "report", "resumable", "resume_prompt", "scan", "unfinished",
 ]

@@ -191,3 +191,89 @@ is the loop looking at its own measurement.
     blast radius, do not bound the capability. The Job Object is that answer.
   * Claude's `permission_mode` enum. A mode is a bundle of decisions; this repo
     spells each decision as a field on `AutonomyPolicy` so it can be pointed at.
+
+## 4. Borrowed again, the same afternoon: three things the first pass missed
+
+§3 took the parts that make a *rule* enforceable. This pass took the parts that
+make a *history* usable, and every one of them closes a hole this repo could
+demonstrate on itself rather than one it read about.
+
+### 4.1 A run can be branched, not only resumed (`runs.fork`, tool `fork_run`)
+
+Claude Agent SDK's `fork_session` exists because a session is a path taken, and
+the interesting question afterwards is usually "what if it had gone the other
+way". `runs.py` could only `adopt` -- take the record over, rewrite it with the
+new writer's pid, and the original is gone. So trying a different answer cost
+the evidence of the answer that was actually tried, which is the worst trade
+available to a system whose whole claim is that its history is auditable.
+
+`fork(mark, to=N)` writes a second record: same conversation, first N messages,
+new `run_id`, `attempts=0` (a branch is a fresh attempt at the question, not the
+fourth retry of a failing one), `forked_from` naming where it parted, and
+`writer_pid=0` -- because between the fork and the `resume_run` that picks it up
+there is no writer, and stamping the forking process's pid would make the branch
+read `live` and never be resumable. Its `updated_at` is inherited too: nothing
+has happened in this branch since the turn it was cut at, and resetting the
+clock would hide how old the conversation is.
+
+### 4.2 The board gets threads, tags, previews and a watcher (`bus.py`)
+
+Codex's `agent-message-board` protocol carries thread ids, tags, and a
+`PostPreview` bound to a `turn_id`, with the comment that a received preview
+"must never start a new turn". Three separate lessons, all of them about the
+same failure -- a shared log that is technically readable and practically
+useless:
+
+  * `thread=` and `tags=` on `send`/`read`/`tail`. A reader can subscribe to a
+    conversation or a subject instead of reading everything. Absent by default,
+    so every line already on disk stays valid and no migration is implied.
+  * `turn=`, stamped by the sender. It makes "this message arrived while an
+    answer was being computed" a fact instead of a feeling -- the difference
+    between a mid-run correction being *received* and being *blamed* for the
+    next answer.
+  * `public=True` / `--preview`, plus `PREVIEW_CHARS`. A bus entry is a pointer
+    to work, not the work. A reader that pulls a megabyte per line to find out
+    whether it cares stops polling, and a bus nobody polls is a file.
+  * `bus watch --as me`, which is polling and says so. What it removes is the
+    part the reader had to do by hand -- waking up, asking, and remembering
+    where it got to. It deliberately does **not** advance the cursor: a watcher
+    that consumed what it printed would make the same message unread for the
+    session that owns that name.
+
+Filtered reads still advance the cursor past what they hid, for the same reason
+`--mine` already did: a filter that held the cursor back resurrects every
+skipped line on the next call, which turns a subscription into a backlog.
+
+### 4.3 A prompt change is a claim, and now it can be scored (`promptlab.py`)
+
+MetaGPT's own research line (AFlow, SPO) treats a prompt as a searchable
+artefact scored against a benchmark; Claude's SDK separates cache-read from
+cache-write tokens because the *cost* of an edit is measurable. This repo did
+neither: `amend_self` demanded a rationale, got one, and "this reads better" is a
+rationale. Every prompt change on this record was therefore an argument.
+
+`promptlab` is deliberately the small half -- it does not search. It makes a
+comparison *statable*, and then refuses to be helpful:
+
+  * the variant stores its **text**, not a path to it, because `amend_self`
+    replaces the prompt in place and a pointer would describe words that no
+    longer exist;
+  * the same name with **different** text is refused, so a score can never
+    attach itself to a prompt that was never run;
+  * `MIN_N = 2` per side and a spread under 15%, the same rule
+    `measure.BenchResult` applies to kernels -- and for the same reason, which
+    is that this is the exact point where a self-improving loop lies to itself;
+  * the verdict distinguishes **"not measured"** (too few runs -- fix: score
+    more) from **"cannot tell"** (wide spread or overlapping ranges -- fix: a
+    bigger change or more runs). A bare "inconclusive" hides which problem you
+    have;
+  * nothing is deleted. A losing variant is the record of a direction that did
+    not work, which is the only thing that stops the same edit being proposed
+    again next month.
+
+`amend_self(system_prompt)` now files the new text as a variant automatically,
+named by its own digest -- so amending *back* to a prompt that was already
+measured is the same variant and its old scores still apply. Reverting is a real
+move and should not look like a new, unmeasured one. Recording is wrapped in a
+bare `except`: a measurement log that can block a self-amendment is a
+measurement log that will be deleted.

@@ -1432,6 +1432,24 @@ def cmd_runs(args: argparse.Namespace) -> int:
         print(runs_mod.report())
         return 0
 
+    if action == "fork":
+        if not args.run_id:
+            print("which run? `auto runs list` shows the ids.")
+            return 2
+        hit = [m for m in runs_mod.unfinished()
+               if m.run_id == args.run_id or m.run_id.startswith(args.run_id)]
+        if not hit:
+            print(f"no unfinished run {args.run_id!r}.")
+            return 2
+        mark = hit[0]
+        journal = runs_mod.fork(mark, title=getattr(args, "title", "") or "",
+                                to=getattr(args, "at_turn", 0) or None)
+        print(f"forked {mark.run_id} -> {journal.mark.run_id} "
+              f"({len(journal.mark.messages)} message(s)); the original is "
+              f"untouched. Continue it with: auto runs resume --id "
+              f"{journal.mark.run_id}")
+        return 0
+
     if action == "prune":
         gone = runs_mod.prune()
         print(f"removed {len(gone)} record(s) past their TTL."
@@ -1858,13 +1876,17 @@ def build_parser() -> argparse.ArgumentParser:
     rs = sub.add_parser(
         "runs", help="what was interrupted, and pick it up again")
     rs.add_argument("runs_action", nargs="?", default="list",
-                    choices=["list", "resume", "drop", "prune"],
-                    help="list (default) | resume | drop | prune")
+                    choices=["list", "resume", "drop", "prune", "fork"],
+                    help="list (default) | resume | drop | prune | fork")
     rs.add_argument("--id", dest="run_id", default="",
                     help="a run id or its prefix (resume/drop)")
     rs.add_argument("--task", default="",
                     help="pursue this instead of the recorded task")
     rs.add_argument("--why", default="", help="why a run is not wanted (drop)")
+    rs.add_argument("--title", default="",
+                    help="what the branch is trying (fork)")
+    rs.add_argument("--at-turn", dest="at_turn", type=int, default=0,
+                    help="keep only the first N messages (fork; default all)")
     rs.add_argument("--mode", choices=list(MODES), default="standard",
                     help="which agent carries the work on")
     rs.add_argument("--all", dest="do_all", action="store_true",
