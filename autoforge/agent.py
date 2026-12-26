@@ -575,6 +575,66 @@ def _resolve(sandbox: Any, names) -> dict[str, Any]:
     return {n: (n if n in found else None) for n in names}
 
 
+_PROJECT_DOC_CACHE: dict[str, Any] = {}
+
+
+def project_instructions(limit: int = 4000, max_up: int = 3) -> str:
+    """Repo-scoped instructions (AGENTS.md), the way Codex applies them.
+
+    Codex's design lesson, taken from its own repo rather than from its docs:
+    the conventions a session must follow are *in the tree*, at the root, in
+    `AGENTS.md`, and the model is handed them before it reads a single file.
+    This agent's own repo has carried an AGENTS.md since the bus was written --
+    it says a second session cannot see the first, that a lane must be claimed
+    before a shared file is edited, and how to read the board. None of that
+    ever reached the prompt: grepping the package for `AGENTS.md` returned
+    nothing, so the file was documentation for humans and invisible to the
+    agent it was written for. A rule that has to be discovered by opening the
+    file is a rule that is obeyed only when the run happens to look.
+
+    Read once per (path, size, mtime) and cached: a block that changes every
+    turn invalidates the provider's cached prefix for everything behind it, and
+    an instructions file changes about once a week, not once a turn. Empty
+    string when there is none, so a machine without one pays exactly nothing.
+
+    Bounded on purpose. AGENTS.md is a document, not a mandate to spend the
+    context window: the head `limit` characters are kept, and a truncated read
+    says so rather than quietly ending mid-sentence.
+    """
+    cwd = os.getcwd()
+    path = None
+    here = cwd
+    for _ in range(max_up + 1):
+        cand = os.path.join(here, "AGENTS.md")
+        if os.path.isfile(cand):
+            path = cand
+            break
+        parent = os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    if path is None:
+        return ""
+    try:
+        st = os.stat(path)
+        key = f"{path}|{st.st_size}|{int(st.st_mtime)}|{limit}"
+        if key in _PROJECT_DOC_CACHE:
+            return _PROJECT_DOC_CACHE[key]
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+    except OSError:
+        return ""
+    clipped = ""
+    if len(body) > limit:
+        clipped = (f"\n\n[truncated: {len(body)} chars in {path}, "
+                   f"first {limit} kept -- read the file for the rest]")
+        body = body[:limit]
+    out = (f"PROJECT INSTRUCTIONS ({path}) -- the conventions of the tree this "
+           f"run is in, which outrank a habit:\n\n{body}{clipped}")
+    _PROJECT_DOC_CACHE[key] = out
+    return out
+
+
 def host_facts(sandbox: Any = None) -> list[str]:
     """What this machine actually is, probed rather than assumed.
 
@@ -857,6 +917,15 @@ BUILTIN_SCOPES: dict[str, str] = {
     "crawl_stealth": "network",
     "crawl_render": "network",
     "crawl_capabilities": "read_only",
+    # earth-search: a remote index over HTTP. `earthexplorer_status` reads the
+    # configured deployment without uploading anything, but it still opens a
+    # socket to say whether the service is up, and a scope that under-states
+    # what a tool does is the one mistake this table exists to prevent.
+    "earth_search_text": "network",
+    "earth_search_image": "network",
+    "earth_search_location": "network",
+    "earthexplorer_status": "network",
+    "shared_web_search": "network",
 }
 
 
@@ -1029,7 +1098,15 @@ class ForgeAgent:
         # The gate lives on the registry because that is where every tool
         # actually runs. Without this the policy would be a comment again.
         self.registry.policy = self.policy
-        self.registry.confirmer = self.confirmer
+        # Permission rules in front of the terminal question (autonomy/confirm.py
+        # `rule_confirmer`). Claude's permission order is deny -> rules -> ask ->
+        # policy default, and the part worth copying is the first two: an
+        # operator who has already said "never let it touch D:\Windows" should
+        # not be asked again, and one who has said "this one is fine" should not
+        # be asked either. Rounds of the same question are how an approval prompt
+        # trains its reader to stop reading -- the exact failure the terminal
+        # confirmer's own docstring warns about.
+        self.registry.confirmer = self._chained_confirmer()
         # Retiring or quarantining a tool is a judgement about the tool, and a
         # judgement that lasts only until the process exits is not one. The
         # registry owns the transitions; the agent owns the store; this is the
@@ -1274,6 +1351,83 @@ class ForgeAgent:
         # Bring in saved tools too, rather than waiting for a process restart.
         if getattr(self, "store", None) is not None:
             self._load_persisted_tools()
+
+    def _budget_lines(self) -> list[str]:
+        """Tokens spent and cached, by run, from the ledger.
+
+        Claude reports cache-read and cache-write tokens separately because the
+        two cost different amounts, and OpenAI/DeepSeek report
+        `prompt_tokens_details.cached_tokens`. The client already totals both
+        (`core/llm.account_usage`), and the run row in the ledger already carries
+        them -- but nothing ever read them back, so "this loop is getting more
+        expensive" could only be felt, never measured. It is the one number that
+        says whether the prompt budget work actually paid, and it costs one
+        SELECT per run that can fall back to nothing.
+        """
+        if not self.store:
+            return []
+        try:
+            rows = self.store.get_events(limit=200)
+        except Exception:                                   # noqa: BLE001
+            return []
+        runs: list[dict[str, Any]] = []
+        for r in rows:
+            if r.get("kind") != "run":
+                continue
+            payload = r.get("payload") or {}
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    continue
+            usage = payload.get("usage") or {}
+            if not usage:
+                continue
+            runs.append({"prompt": int(usage.get("prompt_tokens") or 0),
+                         "cached": int(usage.get("cached_tokens") or 0),
+                         "calls": int(usage.get("calls") or 0)})
+            if len(runs) >= 5:
+                break
+        if not runs:
+            return []
+        total_prompt = sum(r["prompt"] for r in runs)
+        total_cached = sum(r["cached"] for r in runs)
+        hit = (total_cached / total_prompt) if total_prompt else 0.0
+        last = runs[0]
+        lines = ["TOKEN BUDGET (last %d run(s), from the ledger)" % len(runs)]
+        for i, r in enumerate(runs, 1):
+            pct = (r["cached"] / r["prompt"] * 100) if r["prompt"] else 0.0
+            lines.append(f"- run -{i + 1}: {r['prompt']:,} prompt tokens in "
+                         f"{r['calls']} call(s), {pct:.0f}% served from cache")
+        lines.append(f"- newest run: {last['prompt']:,} prompt tokens; "
+                     f"cache hit {hit * 100:.0f}% across these runs")
+        if runs and hit < 0.2 and total_prompt > 50000:
+            lines.append("- under 20% cached over >50k prompt tokens: something "
+                         "volatile is sitting early in the prompt and invalidating "
+                         "the prefix on every turn")
+        return lines
+
+
+    def _chained_confirmer(self):
+        """Rules first, then the operator. Returned, not installed here.
+
+        Kept as a method so a later tool registration can rebuild it: the rule
+        set is derived from the library (a tool's `effect_signature` and its
+        tags), and a chain built once at construction would answer for a library
+        that no longer exists. Same reason the prompt is rebuilt per run.
+        """
+        from .autonomy.confirm import rule_confirmer
+
+        try:
+            from .configfile import load as _load
+            raw = _load().get("permissions") or {}
+        except Exception:                                  # noqa: BLE001
+            raw = {}
+        inner = self.confirmer
+        chain = rule_confirmer(raw, inner)
+        self._permission_problems = list(getattr(chain, "problems", []))
+        return chain
+
 
     def _import_package(self, path: str) -> str:
         """Install edited source into the running process, mid-turn.
@@ -5841,6 +5995,10 @@ class ForgeAgent:
             }, "required": ["query"]},
             fn=earth_search_text, source="builtin",
             tags=["earth", "satellite", "vision"],
+            # A network tool that declares nothing is gated under every
+            # restricted policy, including the ones that only mean to stop
+            # writes -- which teaches an operator to answer without reading.
+            effect_signature="network",
         ))
         self._add(ToolSpec(
             name="earth_search_image",
@@ -5860,6 +6018,7 @@ class ForgeAgent:
             }, "required": ["image"]},
             fn=earth_search_image, source="builtin",
             tags=["earth", "satellite", "vision"],
+            effect_signature="network",
         ))
         self._add(ToolSpec(
             name="earth_search_location",
@@ -5878,6 +6037,7 @@ class ForgeAgent:
             }, "required": ["lat", "lon"]},
             fn=earth_search_location, source="builtin",
             tags=["earth", "satellite", "vision"],
+            effect_signature="network",
         ))
         self._add(ToolSpec(
             name="earthexplorer_status",
@@ -5890,6 +6050,7 @@ class ForgeAgent:
             parameters={"type": "object", "properties": {}},
             fn=earthexplorer_status, source="builtin",
             tags=["earth", "satellite", "vision"],
+            effect_signature="network",
         ))
 
     def _explorer_client(self):
@@ -6096,6 +6257,7 @@ class ForgeAgent:
                 "num_results":{"type":"integer", "description":"number of results, 1 to 10"}},
                 "required":["query", "objective"]},
             fn=shared_web_search, source="builtin", tags=["network", "search"],
+            effect_signature="network",
         ))
 
     def _tool_gpu(self) -> None:
@@ -7158,8 +7320,24 @@ class ForgeAgent:
             "without verification or bypass safety, authorization or required "
             "user input. This is an instruction, not a hard process timeout."
         )
-        out = (f"{self.system_prompt}\n\n{speed_rule}\n\n{facts}\n\n{menu}\n\n"
-               f"{probe}\n\n{kept}\n\n{mission}{tail}\n\n{self._self_report()}")
+        # Codex reads AGENTS.md before it reads a file; this reads the tree's
+        # own conventions into the prompt for the same reason. It sits
+        # immediately after the base prompt -- before the measured blocks --
+        # because it is the least volatile thing here (a file that changes about
+        # once a week) and the prefix cache only pays while the prefix is
+        # byte-identical. The rule about a second session and a claimed lane is
+        # in that file, and until now nothing put it in front of the loop.
+        docs = project_instructions()
+        # Where the money went, next to what the prompt costs. It is volatile
+        # (a new row every run), so it goes after every stable block for the
+        # same cache-prefix reason the order above is explained by.
+        budget = "\n".join(self._budget_lines())
+        out = (f"{self.system_prompt}\n\n"
+               + (f"{docs}\n\n" if docs else "")
+               + f"{speed_rule}\n\n{facts}\n\n{menu}\n\n"
+               f"{probe}\n\n{kept}\n\n{mission}{tail}\n\n"
+               + (f"{budget}\n\n" if budget else "")
+               + f"{self._self_report()}")
         if self.role_brief:
             # Last, and separately labelled: a role narrows what this run is
             # for, and the point of putting it after the general instructions is
@@ -7364,6 +7542,10 @@ class ForgeAgent:
             # while behaving like a comment.
             "unenforced": self.policy.unenforced,
             "tools": self.registry.report(),
+            # Which programs can veto a tool call, and what the policy rules
+            # say. A gate that cannot be listed cannot be trusted to exist.
+            "hooks": self.registry.hooks_summary(),
+            "permission_problems": list(getattr(self, "_permission_problems", []) or []),
             "amendments": self.selfmod.log(),
             "spawns": self.spawner.summary(),
             "topology": self.topology.to_dict(),

@@ -119,3 +119,75 @@ Network plane — DESIGNED, P0 first
   * Not designed here, on purpose: a TCP stack, an HTTP stack, epoll, io_uring.
     The kernel and uvicorn have those, and on Windows the equivalent is IOCP,
     which `asyncio`'s ProactorEventLoop already is.
+
+## 3. Borrowed in November 2026: four things worth copying, and why each one
+
+Read against three upstreams on 2026-11-26 — `openai/codex` (Rust),
+`FoundationAgents/MetaGPT`, and `anthropics/claude-agent-sdk-python` — looking
+for the *mechanism* rather than the marketing:
+
+    upstream            what it has                      what autoforge did before
+    Codex               AGENTS.md read from the tree     nothing: the repo carried an
+                        approval modes, sandbox policy   AGENTS.md and no code read it
+    MetaGPT             Role/SOP routing, messages      spawn + topology, but no
+                        filtered by subscribed tags      per-role message filter
+    Claude Agent SDK    permission rules (deny > allow   one gate: ask the terminal
+                        > ask), PreToolUse/PostToolUse   operator. Nothing else.
+
+Four gaps were real, and the fix for each is a module rather than a promise.
+
+### 3.1 AGENTS.md goes into the prompt (`agent.project_instructions`)
+
+Codex's own repo carries the conventions a session must follow in the tree, and
+hands them to the model before it reads a file. This repo has had an `AGENTS.md`
+since the bus was written — it says a second session cannot see the first, that a
+lane must be claimed before a shared file is edited, and how to read the board.
+Grepping the package for `AGENTS.md` returned nothing: the file was for humans
+and invisible to the agent it was written for. It is now read once per
+(path, size, mtime), placed immediately after the base prompt (the least volatile
+block, so the provider's cached prefix survives), and capped at 4000 characters
+with the truncation said out loud. A rule that has to be discovered by opening
+the file is a rule obeyed only when the run happens to look.
+
+### 3.2 A program can veto a call (`autonomy/hooks.py`)
+
+Claude Code's `PreToolUse`/`PostToolUse`, with the four properties that make it
+safe rather than the fact that it exists: JSON on stdin (no shell
+interpolation), exit 2 means block and its stdout is the reason, any other
+non-zero exit is advisory so a broken hook never deletes a working tool, and a
+timeout is a refusal rather than consent. Fired inside `ToolRegistry.call`, after
+the operator gate and before the tool — a person at a terminal outranks a script
+they wrote last year. Every firing is a ledger row naming the hook, whether it
+blocked, and whether it broke. Configured from `hooks` in the config file; an
+empty config costs one list iteration.
+
+### 3.3 Permission rules in front of the terminal question (`autonomy/confirm.py`)
+
+Claude's ladder is deny → rules → ask → default. The two properties worth
+copying are that a deny outranks an allow (otherwise the config file's line order
+silently becomes the policy) and that a rule names what it is about — a tool
+pattern plus an optional regex over the arguments — because a bare allow-all
+trains its reader to approve without reading. Anything unmatched falls through to
+whatever was there before, so installing rules never becomes a second way to say
+yes by accident. The refusal message now says *who* refused: "Denied by a
+permission rule" and "Denied by operator" are different facts and must not arrive
+looking identical.
+
+### 3.4 The token bill, read back (`agent._budget_lines`)
+
+Not borrowed from a design document — borrowed from what all three measure and
+this one did not read. `run` rows already carried `usage` (prompt, cached,
+calls); nothing ever read them back. The prompt now carries the last five runs
+and, when the cache hit rate is below 20% over more than 50k prompt tokens, says
+that something volatile is sitting early in the prefix. The client measures; this
+is the loop looking at its own measurement.
+
+### 3.5 What was deliberately NOT taken
+
+  * MetaGPT's post-to-everyone environment. Routing by subscription is the part
+    that pays; broadcasting an SOP to every role is the token bill that
+    `tools/exposure.py` exists to avoid, one layer up.
+  * Codex's allowlist sandbox model. §二.5 above already argues why: bound the
+    blast radius, do not bound the capability. The Job Object is that answer.
+  * Claude's `permission_mode` enum. A mode is a bundle of decisions; this repo
+    spells each decision as a field on `AutonomyPolicy` so it can be pointed at.

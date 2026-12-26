@@ -35,6 +35,7 @@ class ToolAborted(Exception):
 
 
 from .guards import RepeatGuard, spill_output as spill
+from ..autonomy.hooks import HookRunner, parse as parse_hooks
 
 
 @dataclass
@@ -94,6 +95,12 @@ class ToolRegistry:
         # exactly as it did before this existed.
         self.policy = policy
         self.confirmer = confirmer
+        # Program hooks (autonomy/hooks.py). Built here rather than passed in by
+        # every caller for the same reason the policy is: the one place a tool
+        # actually runs is the only place a veto can be applied, and a veto that
+        # an operator has to remember to wire is a veto that is missing on the
+        # path they forgot. Empty config means no subprocess and no cost.
+        self.hooks = self._build_hooks()
         # Where a gate decision goes so that it outlives the process. Optional,
         # and defaulted lazily rather than imported at module scope: `registry`
         # is imported by the sandbox's own tests, and reaching for the audit
@@ -289,6 +296,23 @@ class ToolRegistry:
         if blocked is not None:
             return blocked
 
+        # The program hook, after the operator gate and before the call. Order
+        # matters and is deliberate: the operator's own answer outranks a
+        # script, so a person at the terminal is never second-guessed by
+        # something they wrote last year. A hook that refuses produces a
+        # refusal, not a failure -- the tool did not run, and `spec.stats` is
+        # left alone for the same reason the gate leaves it alone.
+        allowed, refusal, hook_results = self.hooks.before(
+            name, arguments, getattr(spec, "effect_signature", ""))
+        self._log_hooks(name, "before_tool", hook_results)
+        hook_notes = "\n".join(
+            f"[hook failed] {r.command}: {r.broken}" for r in hook_results if r.broken)
+        if not allowed:
+            return ToolResult(
+                name, False, "",
+                error=f"Blocked by hook: {refusal}",
+            )
+
         # Only here: after the state check and after the gate. A tool that was
         # quarantined or that the operator refused did not run, and counting it
         # as used would keep a tool hot on the strength of calls it never made.
@@ -311,7 +335,8 @@ class ToolRegistry:
             # a success with the real error buried in a string.
             if isinstance(out, ToolResult):
                 out.duration_ms = (time.perf_counter() - started) * 1000
-                out.output = self._after_call(name, arguments, out.output)
+                out.output = self._after_call(name, arguments, out.output,
+                                              ok=out.ok, notes=hook_notes)
                 spec.stats.record_call(out.ok, out.error)
                 if self.auto_quarantine:
                     self._maybe_quarantine(spec)
@@ -330,11 +355,30 @@ class ToolRegistry:
         spec.stats.record_call(ok, err)
         if self.auto_quarantine:
             self._maybe_quarantine(spec)
-        out = self._after_call(name, arguments, out)
+        out = self._after_call(name, arguments, out, ok=ok, notes=hook_notes)
         return ToolResult(name, ok, out, err, duration)
 
+    @staticmethod
+    def _build_hooks() -> HookRunner:
+        """Read `hooks` out of the config file. Unreadable config, no hooks."""
+        try:
+            from ..configfile import load as _load
+            raw = _load().get("hooks")
+        except Exception:                                    # noqa: BLE001
+            return HookRunner([], ["config file unreadable; no hooks loaded"])
+        if not raw:
+            return HookRunner()
+        hooks = parse_hooks(raw)
+        problems = []
+        if isinstance(raw, (list, tuple)) and len(hooks) != len(raw):
+            problems.append(f"{len(raw) - len(hooks)} hook entr(y/ies) ignored: "
+                            "need `event` (before_tool|after_tool) and `command`")
+        return HookRunner(hooks, problems)
+
     # -- post-execute guards -------------------------------------------
-    def _after_call(self, name: str, arguments: dict[str, Any], out: str) -> str:
+
+    def _after_call(self, name: str, arguments: dict[str, Any], out: str,
+                    ok: bool = True, notes: str = "") -> str:
         """Bound the output and nudge a model that is stuck in a loop.
 
         Both guards are ported from the harness trees (see tools/guards.py) and
@@ -361,7 +405,55 @@ class ToolRegistry:
             self._guards["repeat_warned"] += 1
             self._log("repeat_guard", name, {"count": self._repeat._count})
             out = (out.rstrip() + "\n\n" + reminder) if out else reminder
+        # Post-hooks last: they read what the tool actually answered, so they
+        # go after everything that may have reshaped it. Advisory only -- the
+        # call already happened and nothing here can take it back.
+        try:
+            results = self.hooks.fire("after_tool", name, arguments,
+                                      ok=ok, output=str(out)[:2000])
+            self._log_hooks(name, "after_tool", results)
+            out = self.hooks.format_after(results, out)
+        except Exception as exc:  # noqa: BLE001 - a broken hook must not fail a call
+            self._log("hook", name, {"error": f"{type(exc).__name__}: {exc}"})
+        if notes:
+            # A pre-hook that failed to answer is not a block, but letting the
+            # call run in silence would make "the check did not happen" look
+            # exactly like "the check passed" -- the one confusion this whole
+            # module is built to avoid.
+            out = (str(out).rstrip() + "\n\n" + notes) if out else notes
         return out
+
+    def _log_hooks(self, name: str, event: str,
+                   results: list[Any]) -> None:
+        """Record every hook that ran, whether it blocked, and whether it broke.
+
+        One row per hook, not one per call: "the hook fired and said yes" and
+        "there was no hook" are different facts, and the second one is what an
+        empty history would otherwise mean.
+        """
+        for r in results or ():
+            try:
+                self._log("hook", name, r.to_dict())
+            except Exception:                                # noqa: BLE001
+                continue
+
+    def set_hooks(self, hooks: Any) -> None:
+        """Replace the hook runner. For a test, or for a config reload."""
+        self.hooks = hooks
+
+    def hooks_summary(self) -> dict[str, Any]:
+        """Which programs can veto a call, and which entries were ignored.
+
+        Printed rather than kept, for the same reason the policy prints its
+        enforcement ledger: a veto nobody can list is indistinguishable from a
+        veto that is not there, and an operator who edited the config and got a
+        typo deserves to see it said out loud instead of silently having no
+        hooks at all.
+        """
+        try:
+            return self.hooks.summary()
+        except Exception as exc:                             # noqa: BLE001
+            return {"hooks": [], "problems": [f"{type(exc).__name__}: {exc}"]}
 
     def guard_stats(self) -> dict[str, int]:
         """How often the post-call guards fired, and how much they took out.
@@ -452,8 +544,18 @@ class ToolRegistry:
                          question=question)
         if answer:
             return None
+        # Who said no is part of the answer. A refusal from a rule the operator
+        # wrote months ago and a refusal from the person at this terminal are
+        # different facts about who decided, and a message that says "operator"
+        # for both makes the second one unanswerable.
+        try:
+            from_rule = (getattr(self.confirmer, "decide", None) is not None
+                         and self.confirmer.decide(name, arguments) is not None)
+        except Exception:                                    # noqa: BLE001
+            from_rule = False
+        who = "a permission rule" if from_rule else "operator"
         return ToolResult(
-            name, False, "", error=f"Denied by operator: {question}",
+            name, False, "", error=f"Denied by {who}: {question}",
             awaiting_confirmation=True,
         )
 

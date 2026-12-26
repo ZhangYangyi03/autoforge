@@ -128,3 +128,115 @@ def describe(needed: list[str], tool_name: str, arguments: dict[str, Any]) -> st
     args = ", ".join(f"{k}={v!r}" for k, v in arguments.items()) or "(no arguments)"
     return (f"allow {tool_name!r} to run? it needs {what}, "
             f"which your policy has switched off. arguments: {args}")
+
+
+# ---------------------------------------------------------------------------
+# Permission rules — the decision an operator made once, applied every time.
+#
+# Claude Code's permission system is a four-step ladder: an explicit deny, then
+# matching allow rules, then "ask the user", then the mode's default. What is
+# worth copying is not the ladder's shape but two properties of its rules:
+#
+#   * a deny outranks an allow, always. Otherwise the order entries happen to
+#     sit in the config file decides whether a prohibition holds, and the
+#     operator has to read their own file top-to-bottom to know what they
+#     meant -- which is the same as not knowing;
+#   * a rule names *what* it is about (a tool, an argument pattern), not just
+#     "yes" or "no". A bare allow-all trains its reader to approve without
+#     reading, and that trained reflex is the real vulnerability.
+#
+# Configuration, in the same JSON config file as everything else:
+#
+#     {"permissions": {
+#        "deny":  [{"tool": "run_shell_command", "args": "rm -rf|del /s"}],
+#        "allow": [{"tool": "run_python|run_shell_command"}]}}
+#
+# `tool` is a regex over the tool name; `args` (optional) is a regex over the
+# JSON dump of the arguments. A rule with no `args` is about the tool. A rule
+# that matches decides the call on its own: `deny` refuses without asking, and
+# `allow` runs without asking. Nothing matched falls through to whatever was
+# there before -- the terminal prompt, or "nobody to ask" -- so installing rules
+# never becomes a second way to say yes by accident.
+
+class RuleConfirmer:
+    """A confirmer that consults rules first and the previous gate second."""
+
+    #: Reason prefixes, so a refusal's provenance is in the text the model and
+    #: the ledger both read. "Denied by rule" and "the operator said no" are
+    #: different facts and must not arrive looking identical.
+    def __init__(self, rules: Any = None, inner: Callable[..., Any] | None = None) -> None:
+        import re as _re
+
+        rules = rules if isinstance(rules, dict) else {}
+        self.deny: list[tuple[Any, Any]] = []
+        self.allow: list[tuple[Any, Any]] = []
+        self.problems: list[str] = []
+        for bucket, target in (("deny", self.deny), ("allow", self.allow)):
+            entries = rules.get(bucket) or []
+            if not isinstance(entries, (list, tuple)):
+                self.problems.append(f"permissions.{bucket} is not a list; ignored")
+                continue
+            for entry in entries:
+                if isinstance(entry, str):
+                    entry = {"tool": entry}
+                if not isinstance(entry, dict) or not entry.get("tool"):
+                    self.problems.append(
+                        f"permissions.{bucket} entry without a `tool` ignored")
+                    continue
+                try:
+                    tool_rx = _re.compile(str(entry["tool"]))
+                except _re.error as exc:
+                    self.problems.append(
+                        f"permissions.{bucket} pattern {entry['tool']!r}: {exc}")
+                    continue
+                args_rx = None
+                if entry.get("args"):
+                    try:
+                        args_rx = _re.compile(str(entry["args"]))
+                    except _re.error as exc:
+                        self.problems.append(
+                            f"permissions.{bucket} args pattern {entry['args']!r}: {exc}")
+                        continue
+                target.append((tool_rx, args_rx))
+        self.inner = inner
+
+    @staticmethod
+    def _hits(rule: tuple[Any, Any], tool: str, arguments: dict[str, Any]) -> bool:
+        tool_rx, args_rx = rule
+        if not tool_rx.search(tool):
+            return False
+        if args_rx is None:
+            return True
+        try:
+            import json as _json
+            blob = _json.dumps(arguments, ensure_ascii=False, default=str)
+        except Exception:                                    # noqa: BLE001
+            blob = repr(arguments)
+        return bool(args_rx.search(blob))
+
+    def decide(self, tool: str, arguments: dict[str, Any]) -> bool | None:
+        """True=run, False=refuse, None=no rule spoke."""
+        # Deny first and to completion: a rule that says no must not be
+        # outvoted by one that says yes, or the config file's line order
+        # silently becomes part of the policy.
+        for rule in self.deny:
+            if self._hits(rule, tool, arguments):
+                return False
+        for rule in self.allow:
+            if self._hits(rule, tool, arguments):
+                return True
+        return None
+
+    def __call__(self, tool: str, arguments: dict[str, Any],
+                 freedoms: list[str]) -> bool | None:
+        verdict = self.decide(tool, arguments)
+        if verdict is not None:
+            return verdict
+        if self.inner is None:
+            return None
+        return self.inner(tool, arguments, freedoms)
+
+
+def rule_confirmer(rules: Any, inner: Callable[..., Any] | None = None) -> RuleConfirmer:
+    """Build the chained confirmer. `inner` is what gets asked when no rule fits."""
+    return RuleConfirmer(rules, inner)
